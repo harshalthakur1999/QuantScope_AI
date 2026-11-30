@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuantScope AI — Enterprise Financial Research Terminal</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans">
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    function PriceSmaChart({ series }) {
+      if (!series || series.length < 2) return null;
+      const W = 820, H = 220, PAD = 28;
+      const vals = series.flatMap(d => [d.close, d.sma_20, d.sma_50, d.sma_200].filter(v => v != null));
+      const minP = Math.min(...vals) * 0.99, maxP = Math.max(...vals) * 1.01;
+      const span = Math.max(maxP - minP, 1);
+      const xAt = i => PAD + (i / (series.length - 1)) * (W - PAD * 2);
+      const yAt = v => H - PAD - ((v - minP) / span) * (H - PAD * 2);
+      const line = k => {
+        let d = "";
+        series.forEach((r, i) => {
+          if (r[k] != null) d += (d ? " L" : "M") + xAt(i).toFixed(1) + "," + yAt(r[k]).toFixed(1);
+        });
+        return d;
+      };
+      return (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+          <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+            <div>
+              <h3 className="text-sm font-semibold text-cyan-400">Adjusted Close & Moving Averages ({series.length} Sessions)</h3>
+              <p className="text-[11px] text-slate-400">{series[0].date} to {series[series.length - 1].date}</p>
+            </div>
+            <div className="flex gap-4 text-xs">
+              <span className="text-emerald-400 font-semibold">● Close</span>
+              <span className="text-cyan-400">● SMA 20</span>
+              <span className="text-amber-400">● SMA 50</span>
+              <span className="text-rose-400">● SMA 200</span>
+            </div>
+          </div>
+          <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-52 bg-slate-950/70 rounded-lg border border-slate-800">
+            <path d={line("sma_200")} fill="none" stroke="#fb7185" strokeWidth="1.5" strokeDasharray="4 3" />
+            <path d={line("sma_50")} fill="none" stroke="#fbbf24" strokeWidth="1.5" />
+            <path d={line("sma_20")} fill="none" stroke="#38bdf8" strokeWidth="1.5" />
+            <path d={line("close")} fill="none" stroke="#34d399" strokeWidth="2.2" />
+            <text x={PAD} y={16} fill="#94a3b8" fontSize="10">High: ₹{maxP.toFixed(1)}</text>
+            <text x={PAD} y={H - 8} fill="#94a3b8" fontSize="10">Low: ₹{minP.toFixed(1)}</text>
+          </svg>
+        </div>
+      );
+    }
+
+    function App() {
+      const [tab, setTab] = useState("overview");
+      const [companies, setCompanies] = useState([]);
+      const [symbol, setSymbol] = useState("RELIANCE");
+      const [stockData, setStockData] = useState(null);
+      const [pack, setPack] = useState(null);
+      const [mlData, setMlData] = useState(null);
+      const [screenerRows, setScreenerRows] = useState([]);
+      const [filters, setFilters] = useState({ min_roce_pct: 20, max_debt_to_equity: 0.5, min_rsi_14: 50, above_sma_200: true });
+      const [question, setQuestion] = useState("What was the FY25 capital expenditure and New Energy Giga Complex progress?");
+      const [ragData, setRagData] = useState(null);
+      const [nlQ, setNlQ] = useState("Show top 8 IT stocks with ROE above 20 and RSI below 75");
+      const [nlData, setNlData] = useState(null);
+      const [pfData, setPfData] = useState(null);
+      const [runs, setRuns] = useState([]);
+      const [pdfMeta, setPdfMeta] = useState({ title: "FY2024-25 Annual Report", fiscal_year: "FY2025", file: null });
+      const [pipeOut, setPipeOut] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [liveQuote, setLiveQuote] = useState(null);
+      const [autoLive, setAutoLive] = useState(true);
+
+      useEffect(() => {
+        let active = true;
+        const pollQuote = () => {
+          fetch(`/api/v1/stocks/${symbol}/live-quote`)
+            .then(r => r.json())
+            .then(q => { if (active && !q.detail) setLiveQuote(q); })
+            .catch(() => {});
+        };
+        pollQuote();
+        if (!autoLive) return () => { active = false; };
+        const timer = setInterval(pollQuote, 15000);
+        return () => { active = false; clearInterval(timer); };
+      }, [symbol, autoLive]);
+
+      const loadCompanies = () => fetch("/api/v1/companies").then(r => r.json()).then(setCompanies).catch(() => {});
+      const refreshStock = sym => {
+        setLoading(true);
+        Promise.all([
+          fetch(`/api/v1/stocks/${sym}`).then(r => r.json()),
+          fetch(`/api/v1/stocks/${sym}/analytics-pack`).then(r => r.json()),
+          fetch(`/api/v1/ml/evaluate/${sym}`).then(r => r.json())
+        ]).then(([s, p, m]) => {
+          setStockData(s); setPack(p.detail ? null : p); setMlData(m.detail ? null : m); setLoading(false);
+        }).catch(() => setLoading(false));
+      };
+
+      useEffect(() => { loadCompanies(); }, []);
+      useEffect(() => { refreshStock(symbol); }, [symbol]);
+
+      const runScreener = async () => {
+        setLoading(true);
+        const d = await (await fetch("/api/v1/screener", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...filters, limit: 30 }) })).json();
+        setScreenerRows(d.results || []); setLoading(false);
+      };
+      const runCopilot = async () => {
+        setLoading(true);
+        setRagData(await (await fetch("/api/v1/research/query", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ symbol, question }) })).json());
+        setLoading(false);
+      };
+      const runNlSql = async () => {
+        setLoading(true);
+        setNlData(await (await fetch("/api/v1/copilot/nl-sql", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: nlQ }) })).json());
+        setLoading(false);
+      };
+      const analyzePf = async f => {
+        setLoading(true);
+        const fd = new FormData(); fd.append("file", f);
+        setPfData(await (await fetch("/api/v1/portfolio/analyze", { method: "POST", body: fd })).json());
+        setLoading(false);
+      };
+      const fetchRuns = async () => setRuns(await (await fetch("/api/v1/governance/runs")).json());
+      const uploadPdf = async () => {
+        if (!pdfMeta.file) return;
+        setLoading(true);
+        const fd = new FormData(); fd.append("symbol", symbol); fd.append("title", pdfMeta.title); fd.append("fiscal_year", pdfMeta.fiscal_year); fd.append("file", pdfMeta.file);
+        setPipeOut(await (await fetch("/api/v1/rag/upload-pdf", { method: "POST", body: fd })).json());
+        await fetchRuns(); setLoading(false);
+      };
+      const uploadXbrl = async f => {
+        setLoading(true);
+        const fd = new FormData(); fd.append("file", f);
+        setPipeOut(await (await fetch("/api/v1/pipelines/xbrl/upload", { method: "POST", body: fd })).json());
+        await fetchRuns(); refreshStock(symbol); setLoading(false);
+      };
+      const sampleXbrl = () => {
+        const xml = '<?xml version="1.0"?><xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:in="http://www.bseindia.com/xbrl/fin"><in:Symbol>TCS</in:Symbol><in:DateOfEndOfReportingPeriod>2025-03-31</in:DateOfEndOfReportingPeriod><in:RevenueFromOperations>2553240000000</in:RevenueFromOperations><in:ProfitLossForPeriod>485530000000</in:ProfitLossForPeriod><in:BasicEarningsLossPerShareFromContinuingOperations>134.19</in:BasicEarningsLossPerShareFromContinuingOperations></xbrli:xbrl>';
+        uploadXbrl(new File([xml], "TCS_FY2025_XBRL.xml", { type: "text/xml" }));
+      };
+      const runPipePost = async url => {
+        setLoading(true);
+        setPipeOut(await (await fetch(url, { method: "POST" })).json());
+        loadCompanies(); await fetchRuns(); refreshStock(symbol); setLoading(false);
+      };
+      const fmt = (v, s = "") => v == null ? "N/A" : `${Number(v).toLocaleString("en-IN", { maximumFractionDigits: 2 })}${s}`;
+
+      return (
+        <div className="max-w-7xl mx-auto px-4 py-6">
+          <div className="bg-amber-950/60 border border-amber-700/60 text-amber-200 text-xs px-4 py-2 rounded-lg mb-5 flex flex-wrap justify-between items-center gap-2">
+            <span><strong>REGULATORY COMPLIANCE NOTICE:</strong> Institutional Research & Quantitative Analytics Only — Non-Advisory.</span>
+            <span className="font-mono text-emerald-400">DB: PostgreSQL + pgvector | Universe: {companies.length || 50} Equities</span>
+          </div>
+
+          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4 mb-6">
+            <div>
+              <h1 className="text-2xl font-bold text-white">QuantScope <span className="text-cyan-400">AI</span></h1>
+              <p className="text-xs text-slate-400">Enterprise Equity Research, Walk-Forward ML, NL-to-SQL & Source-Cited RAG Terminal</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <select value={symbol} onChange={e => setSymbol(e.target.value)} className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm font-semibold text-cyan-300">
+                {(companies.length ? companies : [{ nse_symbol: "RELIANCE", company_name: "Reliance Industries" }]).map(c => (
+                  <option key={c.nse_symbol} value={c.nse_symbol}>{c.nse_symbol} — {c.company_name}</option>
+                ))}
+              </select>
+              <a href={`/api/v1/stocks/${symbol}/export-excel`} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3.5 py-2 rounded-lg text-xs">⬇ Export Excel (.xlsx)</a>
+            </div>
+          </header>
+
+          {liveQuote && (
+            <div className="bg-slate-900/90 border border-cyan-800/60 rounded-xl px-4 py-2.5 mb-5 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="flex items-center gap-1.5 font-mono font-semibold text-cyan-300">
+                  <span className={`w-2 h-2 rounded-full ${liveQuote.is_market_open ? "bg-emerald-400 animate-ping" : "bg-amber-400"}`}></span>
+                  {liveQuote.market_state}
+                </span>
+                <span className="text-sm font-bold text-white">{liveQuote.symbol}: ₹{fmt(liveQuote.live_price)}</span>
+                <span className={`font-semibold ${liveQuote.change >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                  {liveQuote.change >= 0 ? "▲" : "▼"} ₹{Math.abs(liveQuote.change).toFixed(2)} ({liveQuote.change_pct}%)
+                </span>
+                <span className="text-slate-400">Day Range: ₹{fmt(liveQuote.day_low)} – ₹{fmt(liveQuote.day_high)}</span>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-slate-400">Updated: {liveQuote.updated_ist}</span>
+                <button onClick={() => setAutoLive(!autoLive)} className={`px-2.5 py-1 rounded font-semibold ${autoLive ? "bg-emerald-950 text-emerald-300 border border-emerald-700" : "bg-slate-800 text-slate-300"}`}>
+                  {autoLive ? "Auto-Refresh: ON (15s)" : "Auto-Refresh: PAUSED"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <nav className="flex flex-wrap gap-2 mb-6">
+            {[["overview","1. Company 360° & Peers"],["screener","2. Unified Screener"],["ml","3. ML & Walk-Forward Lab"],["rag","4. AI Copilot & NL-to-SQL"],["portfolio","5. Portfolio Risk"],["pipelines","6. PDF RAG, XBRL & NIFTY 500"]].map(([id, label]) => (
+              <button key={id} onClick={() => { setTab(id); if (id==="screener" && !screenerRows.length) runScreener(); if (id==="rag") { if (!ragData) runCopilot(); if (!nlData) runNlSql(); } if (id==="pipelines") fetchRuns(); }}
+                className={`px-4 py-2 rounded-lg text-sm font-medium ${tab === id ? "bg-cyan-500 text-slate-950 font-bold" : "bg-slate-900 text-slate-300 hover:bg-slate-800"}`}>{label}</button>
+            ))}
+          </nav>
+
+          {loading && <div className="text-xs text-cyan-400 mb-3 animate-pulse">Running quantitative & AI engine...</div>}
+
+          {tab === "overview" && stockData && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <div className="text-xs text-slate-400 uppercase mb-1">{stockData.profile.sector}</div>
+                  <h2 className="text-xl font-bold text-white mb-1">{stockData.profile.company_name}</h2>
+                  <div className="text-xs font-mono text-slate-400 mb-4">ISIN: {stockData.profile.isin}</div>
+                  <div className="text-3xl font-bold text-emerald-400 mb-1">₹{fmt(stockData.market_snapshot.adjusted_close)}</div>
+                  <div className="text-xs text-slate-400">As of {stockData.market_snapshot.as_of_date} | Vol: {fmt(stockData.market_snapshot.volume)}</div>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <h3 className="text-sm font-semibold text-cyan-400 mb-3">Audited Fundamentals</h3>
+                  <div className="grid grid-cols-2 gap-3 text-sm">
+                    <div><span className="text-slate-400 text-xs block">ROCE</span><strong>{fmt(stockData.fundamentals.roce_pct, "%")}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">ROE</span><strong>{fmt(stockData.fundamentals.roe_pct, "%")}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">P/E Ratio</span><strong>{fmt(stockData.fundamentals.pe_ratio, "x")}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">Debt / Equity</span><strong>{fmt(stockData.fundamentals.debt_to_equity)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">Margin / NIM</span><strong>{fmt(stockData.fundamentals.operating_margin_pct, "%")}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">YoY Growth</span><strong>{fmt(stockData.fundamentals.revenue_growth_yoy, "%")}</strong></div>
+                  </div>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <h3 className="text-sm font-semibold text-cyan-400 mb-3">Technical Indicators</h3>
+                  <div className="grid grid-cols-2 gap-3 text-sm">
+                    <div><span className="text-slate-400 text-xs block">RSI (14)</span><strong>{fmt(stockData.technicals.rsi_14)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">ADX (14)</span><strong>{fmt(stockData.technicals.adx_14)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">SMA 20</span><strong>₹{fmt(stockData.technicals.sma_20)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">SMA 50</span><strong>₹{fmt(stockData.technicals.sma_50)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">SMA 200</span><strong>₹{fmt(stockData.technicals.sma_200)}</strong></div>
+                    <div><span className="text-slate-400 text-xs block">ATR (14)</span><strong>₹{fmt(stockData.technicals.atr_14)}</strong></div>
+                  </div>
+                </div>
+              </div>
+
+              {pack && <PriceSmaChart series={pack.chart_series} />}
+
+              {pack && pack.benchmark_summary && (
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+                    <div>
+                      <h3 className="text-sm font-semibold text-cyan-400">Sector Peer Benchmarking — {pack.sector} ({pack.benchmark_summary.peer_count} Peers)</h3>
+                      <p className="text-xs text-slate-400">ROE Sector Percentile Rank: <strong className="text-emerald-400">{pack.benchmark_summary.roe_sector_percentile}%</strong></p>
+                    </div>
+                    <div className="text-xs bg-slate-950 px-3 py-2 rounded-lg border border-slate-800">
+                      {symbol} ROE: <strong>{fmt(pack.benchmark_summary.company_roe_pct, "%")}</strong> vs Sector Avg: <strong className="text-cyan-300">{fmt(pack.benchmark_summary.sector_avg_roe_pct, "%")}</strong>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="text-slate-400 border-b border-slate-800"><tr><th className="py-2">Symbol</th><th>Company</th><th>ROE %</th><th>ROCE %</th><th>P/E</th><th>Debt/Eq</th><th>Margin %</th><th>YoY Growth %</th></tr></thead>
+                      <tbody>
+                        {pack.sector_peers.map(p => (
+                          <tr key={p.symbol} className={`border-b border-slate-800/60 ${p.symbol === symbol ? "bg-cyan-950/30 font-semibold" : ""}`}>
+                            <td className="py-2 text-cyan-300 font-bold">{p.symbol}</td><td>{p.company_name}</td><td className="text-emerald-400">{fmt(p.roe_pct,"%")}</td><td>{fmt(p.roce_pct,"%")}</td><td>{fmt(p.pe_ratio,"x")}</td><td>{fmt(p.debt_to_equity)}</td><td>{fmt(p.margin_pct,"%")}</td><td>{fmt(p.rev_growth_yoy,"%")}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "screener" && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <div className="flex flex-wrap gap-4 items-end mb-5">
+                <div><label className="text-xs text-slate-400 block">Min ROCE %</label><input type="number" value={filters.min_roce_pct} onChange={e => setFilters({ ...filters, min_roce_pct: Number(e.target.value) })} className="bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-sm w-28" /></div>
+                <div><label className="text-xs text-slate-400 block">Max Debt/Eq</label><input type="number" step="0.1" value={filters.max_debt_to_equity} onChange={e => setFilters({ ...filters, max_debt_to_equity: Number(e.target.value) })} className="bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-sm w-28" /></div>
+                <div><label className="text-xs text-slate-400 block">Min RSI-14</label><input type="number" value={filters.min_rsi_14} onChange={e => setFilters({ ...filters, min_rsi_14: Number(e.target.value) })} className="bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-sm w-28" /></div>
+                <label className="flex items-center gap-2 text-sm pb-1.5"><input type="checkbox" checked={filters.above_sma_200} onChange={e => setFilters({ ...filters, above_sma_200: e.target.checked })} /> Price &gt; 200-SMA</label>
+                <button onClick={runScreener} className="bg-cyan-500 text-slate-950 font-bold px-4 py-1.5 rounded-lg text-sm">Run Screener</button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="text-xs text-slate-400 border-b border-slate-800"><tr><th className="py-2">Symbol</th><th>Sector</th><th>Adj Close</th><th>ROCE %</th><th>ROE %</th><th>D/E</th><th>P/E</th><th>RSI-14</th><th>SMA-200</th></tr></thead>
+                  <tbody>
+                    {screenerRows.map(r => (
+                      <tr key={r.nse_symbol} className="border-b border-slate-800/60">
+                        <td className="py-2 font-bold text-cyan-300">{r.nse_symbol}</td><td className="text-xs text-slate-400">{r.sector}</td><td>₹{fmt(r.adj_close)}</td><td className="text-emerald-400 font-semibold">{fmt(r.roce_pct,"%")}</td><td>{fmt(r.roe_pct,"%")}</td><td>{fmt(r.debt_to_equity)}</td><td>{fmt(r.pe_ratio,"x")}</td><td>{fmt(r.rsi_14)}</td><td>₹{fmt(r.sma_200)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {tab === "ml" && mlData && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-2">5-Day Probabilistic Regime</h3>
+                <div className="text-3xl font-bold text-white mb-1">{(mlData.latest_inference.prob_positive_5d_return * 100).toFixed(1)}%</div>
+                <div className="text-xs font-mono text-amber-300 mb-3">{mlData.latest_inference.regime_classification}</div>
+                <div className="text-xs text-slate-400">Annualized Vol: <strong>{mlData.latest_inference.estimated_annualized_volatility_pct}%</strong> | Model: {mlData.model_version}</div>
+              </div>
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-2">Out-of-Sample Validation</h3>
+                <div className="grid grid-cols-2 gap-2 text-sm mt-2">
+                  <div><span className="text-xs text-slate-400 block">ROC-AUC</span><strong>{mlData.out_of_sample_validation.roc_auc}</strong></div>
+                  <div><span className="text-xs text-slate-400 block">Accuracy</span><strong>{(mlData.out_of_sample_validation.accuracy * 100).toFixed(1)}%</strong></div>
+                  <div><span className="text-xs text-slate-400 block">F1 Score</span><strong>{mlData.out_of_sample_validation.f1_score}</strong></div>
+                  <div><span className="text-xs text-slate-400 block">Brier Score</span><strong>{mlData.out_of_sample_validation.brier_calibration_score}</strong></div>
+                </div>
+              </div>
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-2">Walk-Forward Backtest (Net 0.15% Cost)</h3>
+                <div className="grid grid-cols-2 gap-2 text-sm mt-2">
+                  <div><span className="text-xs text-slate-400 block">Strategy Net</span><strong className="text-emerald-400">{mlData.walk_forward_backtest.strategy_net_return_pct}%</strong></div>
+                  <div><span className="text-xs text-slate-400 block">Buy & Hold</span><strong>{mlData.walk_forward_backtest.buy_and_hold_benchmark_pct}%</strong></div>
+                  <div><span className="text-xs text-slate-400 block">Sharpe Ratio</span><strong>{mlData.walk_forward_backtest.annualized_sharpe_ratio}</strong></div>
+                  <div><span className="text-xs text-slate-400 block">Max Drawdown</span><strong>{mlData.walk_forward_backtest.max_drawdown_pct}%</strong></div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "rag" && (
+            <div className="space-y-6">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-3">A. Natural Language-to-SQL Warehouse Copilot</h3>
+                <div className="flex gap-3 mb-4">
+                  <input value={nlQ} onChange={e => setNlQ(e.target.value)} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-4 py-2 text-sm" />
+                  <button onClick={runNlSql} className="bg-emerald-500 text-slate-950 font-bold px-5 py-2 rounded-lg text-sm">Query Database</button>
+                </div>
+                {nlData && (
+                  <div className="space-y-3">
+                    <div className="text-xs text-emerald-300 bg-slate-950 border border-slate-800 rounded-lg p-3"><strong>{nlData.engine}:</strong> {nlData.executive_summary}</div>
+                    <details className="text-xs text-slate-400"><summary className="cursor-pointer hover:text-cyan-300">View Generated SQL</summary><pre className="mt-2 bg-slate-950 p-3 rounded text-[11px] text-cyan-300 overflow-x-auto">{nlData.generated_sql}</pre></details>
+                    {nlData.results && nlData.results.length > 0 && (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="text-slate-400 border-b border-slate-800"><tr>{Object.keys(nlData.results[0]).map(c => <th key={c} className="py-2 pr-3">{c}</th>)}</tr></thead>
+                          <tbody>{nlData.results.map((r, i) => <tr key={i} className="border-b border-slate-800/60">{Object.values(r).map((v, j) => <td key={j} className="py-1.5 pr-3">{v == null ? "N/A" : String(v)}</td>)}</tr>)}</tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-3">B. Source-Cited Annual Report RAG Copilot ({symbol})</h3>
+                <div className="flex gap-3 mb-4">
+                  <input value={question} onChange={e => setQuestion(e.target.value)} className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-4 py-2 text-sm" />
+                  <button onClick={runCopilot} className="bg-cyan-500 text-slate-950 font-bold px-5 py-2 rounded-lg text-sm">Ask Copilot</button>
+                </div>
+                {ragData && (
+                  <div className="space-y-4">
+                    <div className="bg-slate-950 border border-slate-800 rounded-lg p-4">
+                      <ul className="list-disc list-inside text-sm text-slate-200 space-y-1.5">{(ragData.grounded_synthesis || []).map((pt, i) => <li key={i}>{pt}</li>)}</ul>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      {(ragData.source_citations || []).map((c, i) => (
+                        <div key={i} className="bg-slate-950 border border-cyan-900/50 rounded-lg p-4">
+                          <div className="text-xs font-mono text-cyan-400 mb-1">{c.fiscal_year} • Page {c.page_number}</div>
+                          <div className="text-sm font-semibold text-white mb-2">{c.section_heading}</div>
+                          <p className="text-xs text-slate-300">{c.excerpt}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "portfolio" && (
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <div className="flex flex-wrap items-center gap-4 mb-5">
+                <input type="file" accept=".csv" onChange={e => e.target.files[0] && analyzePf(e.target.files[0])} className="text-xs text-slate-300" />
+                <button onClick={() => analyzePf(new File(["symbol,quantity,avg_buy_price\nRELIANCE,25,1280\nTCS,15,2450\nINFY,40,1120\nHDFCBANK,30,1620\nITC,100,290\n"], "sample.csv", { type: "text/csv" }))} className="bg-cyan-500 text-slate-950 font-bold px-4 py-2 rounded-lg text-sm">Analyze Sample NIFTY 50 Portfolio</button>
+              </div>
+              {pfData && (
+                <div className="space-y-5">
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                    <div className="bg-slate-950 p-4 rounded-lg"><span className="text-xs text-slate-400 block">Invested</span><strong className="text-lg">₹{fmt(pfData.summary.total_invested)}</strong></div>
+                    <div className="bg-slate-950 p-4 rounded-lg"><span className="text-xs text-slate-400 block">Current Value</span><strong className="text-lg text-cyan-300">₹{fmt(pfData.summary.total_current_value)}</strong></div>
+                    <div className="bg-slate-950 p-4 rounded-lg"><span className="text-xs text-slate-400 block">Unrealized P&L</span><strong className="text-lg text-emerald-400">₹{fmt(pfData.summary.total_unrealized_pnl)} ({pfData.summary.total_return_pct}%)</strong></div>
+                    <div className="bg-slate-950 p-4 rounded-lg"><span className="text-xs text-slate-400 block">Volatility</span><strong className="text-lg">{pfData.summary.annualized_volatility_pct}%</strong></div>
+                    <div className="bg-slate-950 p-4 rounded-lg"><span className="text-xs text-slate-400 block">Max Drawdown</span><strong className="text-lg text-amber-400">{pfData.summary.max_drawdown_pct}%</strong></div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm text-left">
+                      <thead className="text-xs text-slate-400 border-b border-slate-800"><tr><th className="py-2">Symbol</th><th>Sector</th><th>Qty</th><th>Avg Buy</th><th>Latest</th><th>Value</th><th>P&L %</th></tr></thead>
+                      <tbody>{pfData.positions.map(p => <tr key={p.symbol} className="border-b border-slate-800/60"><td className="py-2 font-bold text-cyan-300">{p.symbol}</td><td className="text-xs text-slate-400">{p.sector}</td><td>{p.quantity}</td><td>₹{fmt(p.avg_buy_price)}</td><td>₹{fmt(p.latest_price)}</td><td>₹{fmt(p.current_value)}</td><td className="text-emerald-400">{p.unrealized_pnl_pct}%</td></tr>)}</tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "pipelines" && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <h3 className="text-sm font-semibold text-cyan-400 mb-2">1. Annual Report PDF RAG</h3>
+                  <input value={pdfMeta.title} onChange={e => setPdfMeta({ ...pdfMeta, title: e.target.value })} className="w-full bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-xs mb-2" />
+                  <input type="file" accept=".pdf" onChange={e => setPdfMeta({ ...pdfMeta, file: e.target.files[0] })} className="text-xs text-slate-300 mb-3 block" />
+                  <button onClick={uploadPdf} className="bg-cyan-500 text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs">Index PDF into pgvector</button>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <h3 className="text-sm font-semibold text-cyan-400 mb-2">2. BSE/NSE Ind-AS XBRL Parser</h3>
+                  <input type="file" accept=".xml" onChange={e => e.target.files[0] && uploadXbrl(e.target.files[0])} className="text-xs text-slate-300 mb-3 block" />
+                  <button onClick={sampleXbrl} className="bg-cyan-500 text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs">Test Sample TCS XBRL</button>
+                </div>
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                  <h3 className="text-sm font-semibold text-cyan-400 mb-2">3. NIFTY 500 & Daily EOD Sync</h3>
+                  <div className="flex flex-wrap gap-2 mt-3">
+                    <button onClick={() => runPipePost("/api/v1/universe/expand-nifty500")} className="bg-amber-400 text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs">Expand to NIFTY 500</button>
+                    <button onClick={() => runPipePost("/api/v1/pipelines/sync-eod")} className="bg-emerald-500 text-slate-950 font-bold px-3 py-1.5 rounded-lg text-xs">Run Daily EOD Sync</button>
+                  </div>
+                </div>
+              </div>
+              {pipeOut && <pre className="bg-slate-900 border border-emerald-800 p-4 rounded-xl text-xs text-emerald-300 overflow-x-auto">{JSON.stringify(pipeOut, null, 2)}</pre>}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+                <h3 className="text-sm font-semibold text-cyan-400 mb-3">Data Lineage & Governance Audit Trail</h3>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-left">
+                    <thead className="text-slate-400 border-b border-slate-800"><tr><th className="py-2">Pipeline</th><th>Source</th><th>Status</th><th>Processed</th><th>Inserted</th><th>Completed (UTC)</th></tr></thead>
+                    <tbody>{runs.map(r => <tr key={r.run_id} className="border-b border-slate-800/60"><td className="py-2 font-mono text-cyan-300">{r.pipeline_name}</td><td>{r.source_name}</td><td><span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 font-semibold">{r.status}</span></td><td>{r.records_processed}</td><td>{r.records_inserted}</td><td className="font-mono text-slate-400">{r.completed_at || r.started_at}</td></tr>)}</tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+services:
+  quantscope-db:
+    image: pgvector/pgvector:pg17
+    container_name: quantscope_pgvector
+    environment:
+      POSTGRES_USER: quantscope_user
+      POSTGRES_PASSWORD: quantscope_strong_password_2026
+      POSTGRES_DB: quantscope_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - quantscope_pgdata:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+
+  quantscope-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quantscope_api
+    depends_on:
+      - quantscope-db
+    environment:
+      DATABASE_URL: postgresql+psycopg://quantscope_user:quantscope_strong_password_2026@quantscope-db:5432/quantscope_db
+    ports:
+      - "8000:8000"
+
+volumes:
+  quantscope_pgdata:
